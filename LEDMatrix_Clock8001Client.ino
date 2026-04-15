@@ -1,17 +1,19 @@
 /*********************************************************************************************************
   MatrixClock with Web Interface (Simplified & Fixed Time Display)
   *********************************************************************************************************
-  Author: HACK Labs / Modified by Adrian Davis / Further Modified: [Your Name]
+  Author: HACK Labs / Modified by Adrian Davis / Further Modified: Michael Mattausch
   Description:
     - Removed dynamic scrolling for HH:MM:SS so that time is shown in fixed positions
       on a 32×8 LED matrix (4 MAX7219 modules).
     - Uses exactly 7 initialization commands for MAX7219.
     - No pin reversal logic.
     - Scrolls the IP address once at startup.
-    - Listens on UDP port 1245 for messages containing
-          "/clock/state,issssiHHMMSS"
-      When such a packet is received, it prints the full packet plus the extracted HHMMSS
-      and updates the RTC.
+    - Listens on UDP port 1245 for Clock8001 V4 OSC packets.
+    - Supports /clock/state (standalone packets, updates RTC).
+    - Supports /clock/timer/N/state and /clock/source/N/state (from OSC bundles).
+    - Source type (Timer/Source) and number (1-9) configurable via web interface.
+    - When timer/source is active, it drives the display directly (RTC suppressed).
+    - Displays "NN:NN:NN" on timeout (3s without timer/source packet).
 *********************************************************************************************************/
 
 #include <SPI.h>
@@ -29,6 +31,9 @@
 #define CS_PIN         15   // MAX7219 CS
 #define MATRIX_COUNT   4    // 4 modules (each 8 columns wide = 32 total)
 
+// Source (Timer/Source) and number are configured via the web interface
+#define SOURCE_TYPE_TIMER  0
+#define SOURCE_TYPE_SOURCE 1
 
 // --------------------- Global Objects ---------------------
 Ticker ticker;
@@ -46,6 +51,12 @@ uint8_t hour1, hour2;
 // Reverse display sensor
 bool reverseDisplay = false;   // global flag
 
+// Timer/Source active flag: true = timer/source packet drives display, RTC is suppressed
+bool timerActive = false;
+unsigned long lastTimerPacket = 0;
+#define TIMER_TIMEOUT_MS  3000  // After 3s without timer packet → "NN:NN:NN"
+#define UDP_MAX_PACKET   4096  // Max. packet size we allocate (ESP8266 has ~40KB heap)
+
 // clipping characters
 unsigned short maxPosX = MATRIX_COUNT * 8 - 1;
 
@@ -59,10 +70,13 @@ struct Settings {
   int  brightness;          // 0-15
   bool displayModeHHMMSS;   // true for HH:MM:SS, false for MM:SS (we use HH:MM:SS here)
   bool useRTC;
+  uint8_t sourceType;       // 0=timer, 1=source (SOURCE_TYPE_TIMER / SOURCE_TYPE_SOURCE)
+  uint8_t sourceNumber;     // 1-9: /clock/timer/N/state or /clock/source/N/state
 } settings;
 
 #define EEPROM_SIZE    512
-#define EEPROM_MAGIC   0xABCD
+#define EEPROM_MAGIC_V1  0xABCD  // Original layout (without sourceType/sourceNumber)
+#define EEPROM_MAGIC     0xABCE  // v2 layout (with sourceType + sourceNumber)
 
 char ssid[32] = "";
 char pass[32] = "";
@@ -368,27 +382,62 @@ void charToMatrix2(unsigned short ch, int PosX, short PosY);
 void scrollText(const char* text);
 void handleScrolling();
 void handleClock8001Packet(const char* packet);
+void handleOscTimePacket(const uint8_t* data, int len, const char* addrPrefix);
+void processOscMessage(const uint8_t* msg, int msgLen);
+void parseOscBundle(const uint8_t* data, int len);
 
 // --------------------- EEPROM Settings ---------------------
+// Old settings layout for EEPROM migration
+struct SettingsV1 {
+  int  timeOffset;
+  bool dateScrollEnabled;
+  int  brightness;
+  bool displayModeHHMMSS;
+  bool useRTC;
+};
+
 void loadSettings() {
   EEPROM.begin(EEPROM_SIZE);
   uint16_t magic;
   EEPROM.get(0, magic);
-  if (magic != EEPROM_MAGIC) {
+
+  if (magic == EEPROM_MAGIC) {
+    // Current layout — read directly
+    EEPROM.get(sizeof(uint16_t), settings);
+    EEPROM.get(sizeof(uint16_t)+sizeof(settings), ssid);
+    EEPROM.get(sizeof(uint16_t)+sizeof(settings)+sizeof(ssid), pass);
+    Serial.println("Settings loaded from EEPROM.");
+
+  } else if (magic == EEPROM_MAGIC_V1) {
+    // Migrate from v1 (original layout without sourceType/sourceNumber)
+    Serial.println("EEPROM v1 detected – migrating...");
+    SettingsV1 old;
+    EEPROM.get(sizeof(uint16_t), old);
+    EEPROM.get(sizeof(uint16_t)+sizeof(SettingsV1), ssid);
+    EEPROM.get(sizeof(uint16_t)+sizeof(SettingsV1)+sizeof(ssid), pass);
+    settings.timeOffset        = old.timeOffset;
+    settings.dateScrollEnabled = old.dateScrollEnabled;
+    settings.brightness        = old.brightness;
+    settings.displayModeHHMMSS = old.displayModeHHMMSS;
+    settings.useRTC            = old.useRTC;
+    settings.sourceType        = SOURCE_TYPE_TIMER;
+    settings.sourceNumber      = 1;
+    saveSettings();
+    Serial.printf("Migration v1→v2 done. SSID: '%s'\n", ssid);
+
+  } else {
+    // Fresh EEPROM
     Serial.println("EEPROM not init. Setting defaults.");
     settings.timeOffset = 0;
     settings.dateScrollEnabled = true;
     settings.brightness = 2; // default brightness
     settings.displayModeHHMMSS = true;
     settings.useRTC = true; // default to true
+    settings.sourceType   = SOURCE_TYPE_TIMER;
+    settings.sourceNumber = 1;
     strcpy(ssid, "");
     strcpy(pass, "");
     saveSettings();
-  } else {
-    EEPROM.get(sizeof(uint16_t), settings);
-    EEPROM.get(sizeof(uint16_t)+sizeof(settings), ssid);
-    EEPROM.get(sizeof(uint16_t)+sizeof(settings)+sizeof(ssid), pass);
-    Serial.println("Settings loaded from EEPROM.");
   }
   EEPROM.end();
 }
@@ -715,7 +764,118 @@ void handleClock8001Packet(const char* packet) {
   rtcToTime();
 }
 
+// --------------------- OSC Bundle Parser ---------------------
+// OSC Bundle Format:
+//   Bytes 0-7:   "#bundle\0"
+//   Bytes 8-15:  Timetag (8 bytes, ignored)
+//   Then per embedded message:
+//     4 bytes:   Message length (big-endian int32)
+//     N bytes:   The OSC message itself
+//
+// Extracts all embedded messages and passes them to processOscMessage().
+void parseOscBundle(const uint8_t* data, int len) {
+  if (len < 16 || memcmp(data, "#bundle", 7) != 0) return;
 
+  int pos = 16;  // Skip "#bundle\0" (8) + timetag (8)
+
+  while (pos + 4 <= len) {
+    // Message length: 4 bytes big-endian
+    int32_t msgLen = ((int32_t)data[pos] << 24) |
+                     ((int32_t)data[pos+1] << 16) |
+                     ((int32_t)data[pos+2] << 8) |
+                     (int32_t)data[pos+3];
+    pos += 4;
+
+    if (msgLen <= 0 || pos + msgLen > len) {
+      // Packet ends here — can happen due to buffer truncation, not an error
+      break;
+    }
+
+    processOscMessage(data + pos, msgLen);
+    pos += msgLen;
+  }
+}
+
+// --------------------- OSC Message Dispatcher ---------------------
+// Called for each individual OSC message (directly or extracted from bundle).
+// Processes /clock/timer/ and /clock/source/ messages.
+void processOscMessage(const uint8_t* msg, int msgLen) {
+  if (msgLen < 20) return;
+
+  if (memcmp(msg, "/clock/timer/", 13) == 0) {
+    handleOscTimePacket(msg, msgLen, "/clock/timer/");
+  } else if (memcmp(msg, "/clock/source/", 14) == 0) {
+    handleOscTimePacket(msg, msgLen, "/clock/source/");
+  }
+}
+
+// --------------------- Generic OSC Time Handler ---------------------
+// Processes /clock/timer/N/state AND /clock/source/N/state.
+// addrPrefix is "/clock/timer/" (13 chars) or "/clock/source/" (14 chars).
+// Both have the time string (HH:MM:SS or HH:MM:SS:FF) at argument position 3.
+// For HH:MM:SS:FF only HH:MM:SS is used (32×8 matrix has no room for frames).
+void handleOscTimePacket(const uint8_t* data, int len, const char* addrPrefix) {
+  int prefixLen = strlen(addrPrefix);
+
+  // Number from address: directly after the prefix
+  if (len < prefixLen + 7) return;  // At least "N/state"
+
+  char numDigit = data[prefixLen];
+  if (numDigit < '1' || numDigit > '9') return;
+  int num = numDigit - '0';
+
+  // Check if type and number match the configured setting
+  bool isTimer = (addrPrefix[7] == 't');  // "/clock/timer/" vs "/clock/source/"
+  uint8_t expectedType = isTimer ? SOURCE_TYPE_TIMER : SOURCE_TYPE_SOURCE;
+
+  if (expectedType != settings.sourceType || num != settings.sourceNumber) return;
+
+  // Search for HH:MM:SS pattern (byte-by-byte, OSC is null-padded)
+  // Also matches HH:MM:SS:FF — we only take the first 8 characters
+  char timeStr[9] = {0};
+  for (int i = 0; i <= len - 8; i++) {
+    if (data[i]   >= '0' && data[i]   <= '9' &&
+        data[i+1] >= '0' && data[i+1] <= '9' &&
+        data[i+2] == ':'                       &&
+        data[i+3] >= '0' && data[i+3] <= '9' &&
+        data[i+4] >= '0' && data[i+4] <= '9' &&
+        data[i+5] == ':'                       &&
+        data[i+6] >= '0' && data[i+6] <= '9' &&
+        data[i+7] >= '0' && data[i+7] <= '9') {
+      memcpy(timeStr, &data[i], 8);
+      timeStr[8] = '\0';
+      break;
+    }
+  }
+
+  if (timeStr[0] == '\0') {
+    Serial.printf("[OSC] %s%d: No HH:MM:SS pattern found.\n",
+                  isTimer ? "Timer/" : "Source/", num);
+    return;
+  }
+
+  int hh = (timeStr[0]-'0')*10 + (timeStr[1]-'0');
+  int mm = (timeStr[3]-'0')*10 + (timeStr[4]-'0');
+  int ss = (timeStr[6]-'0')*10 + (timeStr[7]-'0');
+
+  Serial.printf("[OSC] %s%d: %02d:%02d:%02d\n",
+                isTimer ? "Timer/" : "Source/", num, hh, mm, ss);
+
+  // Write directly to display variables
+  hour2 = hh / 10;
+  hour1 = hh % 10;
+  min2  = mm / 10;
+  min1  = mm % 10;
+  sec2  = ss / 10;
+  sec1  = ss % 10;
+
+  currentTime.hour12 = hh;
+  currentTime.min12  = mm;
+  currentTime.sec12  = ss;
+
+  timerActive = true;
+  lastTimerPacket = millis();
+}
 
 // --------------------- Ticker Callback ---------------------
 // Runs every 50 ms; every 20 calls (1 s) sets the 1-second flag.
@@ -802,6 +962,22 @@ void handleRoot() {
   html += "<option value=\"MMSS\"" + String(!settings.displayModeHHMMSS ? " selected" : "") + ">MM:SS</option>";
   html += "</select><br>";
   html += "Use RTC: <input type=\"checkbox\" name=\"useRTC\"" + String(settings.useRTC ? " checked" : "") + "><br>";
+  html += "<hr>";
+  html += "<b>Clock8001 OSC Source</b><br>";
+  html += "Type: <select name=\"sourceType\">";
+  html += "<option value=\"0\"" + String(settings.sourceType == SOURCE_TYPE_TIMER ? " selected" : "") + ">Timer</option>";
+  html += "<option value=\"1\"" + String(settings.sourceType == SOURCE_TYPE_SOURCE ? " selected" : "") + ">Source</option>";
+  html += "</select> ";
+  html += "Number: <select name=\"sourceNumber\">";
+  for (int i = 1; i <= 9; i++) {
+    html += "<option value=\"" + String(i) + "\"";
+    if (settings.sourceNumber == i) html += " selected";
+    html += ">" + String(i) + "</option>";
+  }
+  html += "</select><br>";
+  String typeName = (settings.sourceType == SOURCE_TYPE_TIMER) ? "timer" : "source";
+  html += "<small>Listening for: /clock/" + typeName + "/" + String(settings.sourceNumber) + "/state</small><br>";
+  html += "<hr>";
   html += "<input type=\"submit\" value=\"Save Settings\">";
   html += "</form></body></html>";
   server.send(200, "text/html", html);
@@ -837,6 +1013,18 @@ void handleSaveSettings() {
     String mode = server.arg("displayMode");
     settings.displayModeHHMMSS = (mode == "HHMMSS");
   }
+  if (server.hasArg("sourceType")) {
+    int st = server.arg("sourceType").toInt();
+    if (st == 0 || st == 1) {
+      settings.sourceType = (uint8_t)st;
+    }
+  }
+  if (server.hasArg("sourceNumber")) {
+    int sn = server.arg("sourceNumber").toInt();
+    if (sn >= 1 && sn <= 9) {
+      settings.sourceNumber = (uint8_t)sn;
+    }
+  }
   saveSettings();
   max7219_set_brightness(settings.brightness);
   String reply = "<html><head><title>Saved</title></head><body><h1>Settings Saved!</h1><p>Restarting...</p></body></html>";
@@ -863,6 +1051,9 @@ void setup() {
   max7219_init();
 
   loadSettings();
+  Serial.printf("OSC source: /clock/%s/%d/state\n",
+                settings.sourceType == SOURCE_TYPE_TIMER ? "timer" : "source",
+                settings.sourceNumber);
   max7219_set_brightness(settings.brightness);
 
   Wire.begin(SDA_PIN, SCL_PIN);
@@ -885,68 +1076,112 @@ void loop() {
 
   // Check UDP packets on port 1245
   int packetSize = Udp.parsePacket();
-  if (packetSize) {
-    char udpBuf[255];
-    int len = Udp.read(udpBuf, 254);
-    if (len > 0) {
-      udpBuf[len] = '\0';
-      handleClock8001Packet(udpBuf);
+  if (packetSize > 0) {
+    if (packetSize > UDP_MAX_PACKET) {
+      // Packet too large — discard, protect heap
+      Serial.printf("[WARN] Packet discarded: %d bytes > %d limit\n",
+                    packetSize, UDP_MAX_PACKET);
+      Udp.flush();
+    } else {
+    // Heap allocation: Clock8001 bundles can be 2KB+
+    char* udpBuf = (char*)malloc(packetSize + 1);
+    if (udpBuf == nullptr) {
+      Serial.printf("[ERROR] malloc(%d) failed, Free Heap: %d\n",
+                    packetSize + 1, ESP.getFreeHeap());
+      Udp.flush();
+    } else {
+      int len = Udp.read(udpBuf, packetSize);
+      if (len > 0) {
+        udpBuf[len] = '\0';
+
+        if (memcmp(udpBuf, "#bundle", 7) == 0) {
+          // OSC bundle: parse and extract timer/source messages
+          parseOscBundle((const uint8_t*)udpBuf, len);
+        } else if (memcmp(udpBuf, "/clock/state", 12) == 0) {
+          // Standalone /clock/state packet: update RTC (original behavior)
+          handleClock8001Packet(udpBuf);
+        } else if (memcmp(udpBuf, "/clock/", 7) == 0) {
+          // Single message (not in bundle): timer or source
+          processOscMessage((const uint8_t*)udpBuf, len);
+        }
+      }
+      free(udpBuf);
+    }
+    }  // else packetSize <= UDP_MAX_PACKET
+  }
+
+  // Timer/source timeout: if no packet for 3s → show "NN:NN:NN"
+  if (timerActive && (millis() - lastTimerPacket > TIMER_TIMEOUT_MS)) {
+    timerActive = false;
+    // Show "NN:NN:NN" – use the letter 'N' directly
+    hour2 = 0xFF;  // Sentinel value: caught below in the display block
+    Serial.println("[TIMER] Timeout – no packet for 3s, showing NN:NN:NN");
+  }
+
+  // 1-second events (triggered by ticker)
+  // Check reverseDisplay regardless of timer status
+  if (flagTicker1s) {
+    flagTicker1s = false;
+    // flip orientation if pin is low
+    reverseDisplay = !digitalRead(16);
+
+    // RTC → Display only when no timer/source is active
+    if (settings.useRTC && !timerActive) {
+      rtcToTime();
+      sec1  = currentTime.sec12 % 10;
+      sec2  = currentTime.sec12 / 10;
+      min1  = currentTime.min12 % 10;
+      min2  = currentTime.min12 / 10;
+      hour1 = currentTime.hour12 % 10;
+      hour2 = currentTime.hour12 / 10;
     }
   }
 
-if (settings.useRTC) {
-  rtcToTime();
-
-  // 1-second events (triggered by ticker)
-  if (flagTicker1s) {
-    flagTicker1s = false;
-    sec1  = currentTime.sec12 % 10;
-    sec2  = currentTime.sec12 / 10;
-    min1  = currentTime.min12 % 10;
-    min2  = currentTime.min12 / 10;
-    hour1 = currentTime.hour12 % 10;
-    hour2 = currentTime.hour12 / 10;
-    // flip orientation if pin is low
-    reverseDisplay = !digitalRead(16);
-  }
-}
   // 50-ms events: update display with fixed positions
   if (flagTicker50ms) {
     flagTicker50ms = false;
     clear_Display();
 
-// Dynamically switch to MM:SS if hour == 0
-bool forceMMSS = (currentTime.hour12 == 0);
+    if (hour2 == 0xFF) {
+      // Timeout: show "NN:NN:NN"
+      charToMatrix2('N', 4, 2);
+      charToMatrix2('N', 8, 2);
+      charToMatrix('N', 13, 0);
+      charToMatrix('N', 18, 0);
+      charToMatrix(':', 21, 0);
+      charToMatrix('N', 27, 0);
+      charToMatrix('N', 32, 0);
+    } else {
+      // Dynamically switch to MM:SS if hour == 0
+      bool forceMMSS = (currentTime.hour12 == 0);
 
-  if (settings.displayModeHHMMSS && !forceMMSS) {
+      if (settings.displayModeHHMMSS && !forceMMSS) {
+        charToMatrix2('0' + sec1, 4, 2);
+        charToMatrix2('0' + sec2, 8, 2);
+        //charToMatrix(':', 10, 0);
+        charToMatrix('0' + min1, 13, 0);
+        charToMatrix('0' + min2, 18, 0);
+        charToMatrix(':', 21, 0);
+        charToMatrix('0' + hour1, 27, 0);
+        charToMatrix('0' + hour2, 32, 0);
+      } else {
+        // MM:SS fallback
+        charToMatrix('0' + sec1, 9, 0);
+        charToMatrix('0' + sec2, 14, 0);
+        charToMatrix(':', 17, 0);
+        charToMatrix('0' + min1, 23, 0);
+        charToMatrix('0' + min2, 28, 0);
+      }
+    }
 
-    charToMatrix2('0' + sec1, 4, 2);
-    charToMatrix2('0' + sec2, 8, 2);
-    //charToMatrix(':', 10, 0);
-    charToMatrix('0' + min1, 13, 0);
-    charToMatrix('0' + min2, 18, 0);
-    charToMatrix(':', 21, 0);
-    charToMatrix('0' + hour1, 27, 0);
-    charToMatrix('0' + hour2, 32, 0);
-  } else {
-    // MM:SS fallback
-    charToMatrix('0' + sec1, 9, 0);
-    charToMatrix('0' + sec2, 14, 0);
-    charToMatrix(':', 17, 0);
-    charToMatrix('0' + min1, 23, 0);
-    charToMatrix('0' + min2, 28, 0);
-
+    refresh_display();
   }
-
-  refresh_display();
-}
-
 
   // Handle scrolling text (e.g. the IP address)
   handleScrolling();
 
   // Web server handling
   server.handleClient();
-  
+
   // The ticker callback handles timing.
 }
